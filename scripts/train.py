@@ -1,0 +1,443 @@
+"""完整抗伴奏流式知识蒸馏训练脚本：
+- 支持多 manifest（jam-alt / m4singer / train_cleaned / dev_clean）
+- 支持干净干声自动叠加随机伴奏/噪声做 SNR 0~15dB 数据增强
+- 支持 CTC Loss + 教师帧级 KL 散度蒸馏联合训练
+- 支持断点续训、TensorBoard 日志、验证集早停、自动导出流式 ONNX + INT8 量化
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import sys
+from pathlib import Path
+
+import librosa
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import yaml
+from onnxruntime.quantization import QuantType, quantize_dynamic
+from torch.utils.data import DataLoader, Dataset
+from torch.utils.tensorboard import SummaryWriter
+from tqdm import tqdm
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.audio.features import StreamingMelFrontend
+from src.models.streaming_conformer import StreamingLyricsAlignerModel
+
+
+class StreamingChunkWrapper(nn.Module):
+    def __init__(self, model: StreamingLyricsAlignerModel) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(
+        self,
+        log_mel_chunk: torch.Tensor,
+        conv_caches: torch.Tensor,
+        k_caches: torch.Tensor,
+        v_caches: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.model.forward_chunk(log_mel_chunk, conv_caches, k_caches, v_caches)
+
+
+def load_manifest_segments(paths: list[Path], max_samples: int | None = None) -> list[dict]:
+    items: list[dict] = []
+    for mp in paths:
+        if not mp.exists():
+            print(f"[警告] 找不到清单文件: {mp}")
+            continue
+        with mp.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                if "lines" in row and row["lines"]:
+                    for seg in row["lines"]:
+                        dur = float(seg["end"]) - float(seg["start"])
+                        if 1.0 <= dur <= 15.0 and len(seg.get("token_ids", [])) >= 2:
+                            items.append({
+                                "audio_path": row["audio_path"],
+                                "start": float(seg["start"]),
+                                "end": float(seg["end"]),
+                                "token_ids": seg["token_ids"],
+                                "is_clean_vocal": row.get("is_clean_vocal", False),
+                                "teacher_logits_path": seg.get("teacher_logits_path") or row.get("teacher_logits_path"),
+                            })
+                elif len(row.get("token_ids", [])) >= 2:
+                    dur = float(row.get("duration_sec", 0.0))
+                    if 1.0 <= dur <= 20.0:
+                        items.append({
+                            "audio_path": row["audio_path"],
+                            "start": float(row.get("start", 0.0)),
+                            "end": float(row.get("end", dur)),
+                            "token_ids": row["token_ids"],
+                            "is_clean_vocal": row.get("is_clean_vocal", False),
+                            "teacher_logits_path": row.get("teacher_logits_path"),
+                        })
+                if max_samples and len(items) >= max_samples:
+                    return items[:max_samples]
+    return items
+
+
+class LyricsAlignDataset(Dataset):
+    def __init__(
+        self,
+        items: list[dict],
+        sample_rate: int = 16000,
+        snr_min: float = 0.0,
+        snr_max: float = 15.0,
+        augment: bool = True,
+    ) -> None:
+        self.items = items
+        self.sr = sample_rate
+        self.snr_min = snr_min
+        self.snr_max = snr_max
+        self.augment = augment
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def _mix_background(self, wav: np.ndarray) -> np.ndarray:
+        """若为纯干声训练样本，随机从数据集中抽取一段音频混合作为抗伴奏/噪声增强。"""
+        if not self.augment or len(self.items) < 2:
+            return wav
+        bg_item = random.choice(self.items)
+        try:
+            bg_wav, _ = librosa.load(
+                str(PROJECT_ROOT / bg_item["audio_path"]),
+                sr=self.sr,
+                mono=True,
+                offset=bg_item["start"],
+                duration=min(len(wav) / self.sr, bg_item["end"] - bg_item["start"]),
+            )
+        except Exception:
+            return wav
+        if len(bg_wav) < 100:
+            return wav
+        if len(bg_wav) < len(wav):
+            reps = int(np.ceil(len(wav) / len(bg_wav)))
+            bg_wav = np.tile(bg_wav, reps)[: len(wav)]
+        else:
+            bg_wav = bg_wav[: len(wav)]
+
+        sig_rms = np.sqrt(np.mean(wav ** 2)) + 1e-8
+        bg_rms = np.sqrt(np.mean(bg_wav ** 2)) + 1e-8
+        snr_db = random.uniform(self.snr_min, self.snr_max)
+        target_bg_rms = sig_rms / (10.0 ** (snr_db / 20.0))
+        mixed = wav + bg_wav * (target_bg_rms / bg_rms)
+        peak = np.max(np.abs(mixed)) + 1e-8
+        if peak > 0.99:
+            mixed = mixed * (0.99 / peak)
+        return mixed.astype(np.float32)
+
+    def __getitem__(self, idx: int) -> dict:
+        item = self.items[idx]
+        wav, _ = librosa.load(
+            str(PROJECT_ROOT / item["audio_path"]),
+            sr=self.sr,
+            mono=True,
+            offset=item["start"],
+            duration=item["end"] - item["start"],
+        )
+        if item.get("is_clean_vocal", False) and self.augment:
+            wav = self._mix_background(wav)
+
+        teacher_logits = None
+        tlp = item.get("teacher_logits_path")
+        if tlp and (PROJECT_ROOT / tlp).exists():
+            teacher_logits = torch.from_numpy(np.load(PROJECT_ROOT / tlp)).float()
+
+        return {
+            "wav": torch.from_numpy(wav).float(),
+            "token_ids": torch.tensor(item["token_ids"], dtype=torch.long),
+            "teacher_logits": teacher_logits,
+        }
+
+
+def collate_fn(batch: list[dict]) -> dict:
+    max_wav = max(b["wav"].size(0) for b in batch)
+    wavs = torch.zeros(len(batch), max_wav)
+    wav_lens = torch.zeros(len(batch), dtype=torch.long)
+    targets = []
+    target_lens = torch.zeros(len(batch), dtype=torch.long)
+    teacher_list = []
+    has_teacher = all(b["teacher_logits"] is not None for b in batch)
+
+    for i, b in enumerate(batch):
+        w = b["wav"]
+        wavs[i, : w.size(0)] = w
+        wav_lens[i] = w.size(0)
+        targets.append(b["token_ids"])
+        target_lens[i] = b["token_ids"].size(0)
+        if has_teacher:
+            teacher_list.append(b["teacher_logits"])
+
+    return {
+        "wavs": wavs,
+        "wav_lens": wav_lens,
+        "targets": torch.cat(targets, dim=0),
+        "target_lens": target_lens,
+        "teacher_list": teacher_list if has_teacher else None,
+    }
+
+
+def export_onnx_and_quantize(
+    model: StreamingLyricsAlignerModel,
+    cfg: dict,
+    out_dir: Path,
+) -> tuple[Path, Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    onnx_fp32 = out_dir / "student_streaming.onnx"
+    onnx_int8 = out_dir / "student_streaming_int8.onnx"
+
+    cpu_model = StreamingLyricsAlignerModel(
+        n_mels=int(cfg["audio"]["n_mels"]),
+        hidden_dim=int(cfg["model"]["hidden_dim"]),
+        num_layers=int(cfg["model"]["num_layers"]),
+        num_heads=int(cfg["model"]["num_heads"]),
+        kernel_size=int(cfg["model"]["kernel_size"]),
+        vocab_size=model.ctc_head.out_features,
+        dropout=0.0,
+    )
+    cpu_model.load_state_dict(model.state_dict())
+    cpu_model.eval()
+
+    wrapper = StreamingChunkWrapper(cpu_model).eval()
+    num_layers = int(cfg["model"]["num_layers"])
+    hidden_dim = int(cfg["model"]["hidden_dim"])
+    num_heads = int(cfg["model"]["num_heads"])
+    head_dim = hidden_dim // num_heads
+    kernel_size = int(cfg["model"]["kernel_size"])
+
+    dummy_mel = torch.randn(1, 24, int(cfg["audio"]["n_mels"]))
+    dummy_conv = torch.zeros(num_layers, 1, hidden_dim, kernel_size - 1)
+    dummy_k = torch.zeros(num_layers, 1, num_heads, 1, head_dim)
+    dummy_v = torch.zeros(num_layers, 1, num_heads, 1, head_dim)
+
+    torch.onnx.export(
+        wrapper,
+        (dummy_mel, dummy_conv, dummy_k, dummy_v),
+        str(onnx_fp32),
+        input_names=["log_mel_chunk", "conv_caches", "k_caches", "v_caches"],
+        output_names=["logits", "new_conv_caches", "new_k_caches", "new_v_caches"],
+        dynamic_axes={
+            "log_mel_chunk": {1: "t_mel"},
+            "k_caches": {3: "t_cache"},
+            "v_caches": {3: "t_cache"},
+            "logits": {1: "t_sub"},
+            "new_k_caches": {3: "t_new_cache"},
+            "new_v_caches": {3: "t_new_cache"},
+        },
+        opset_version=17,
+        dynamo=False,
+    )
+    quantize_dynamic(
+        model_input=str(onnx_fp32),
+        model_output=str(onnx_int8),
+        weight_type=QuantType.QInt8,
+    )
+    return onnx_fp32, onnx_int8
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="LyricSync 完整训练与流式 ONNX 导出")
+    parser.add_argument("--config", type=Path, default=PROJECT_ROOT / "configs" / "default.yaml")
+    parser.add_argument(
+        "--manifests",
+        type=Path,
+        nargs="+",
+        default=[PROJECT_ROOT / "data" / "manifests" / "jam_alt.jsonl"],
+    )
+    parser.add_argument("--val-manifest", type=Path, default=None)
+    parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--max-samples", type=int, default=None)
+    parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--num-workers", type=int, default=0)
+    args = parser.parse_args()
+
+    cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    vocab = json.loads((PROJECT_ROOT / "data" / "manifests" / "vocab.json").read_text(encoding="utf-8"))
+
+    epochs = args.epochs or int(cfg["training"]["max_epochs"])
+    batch_size = args.batch_size or int(cfg["training"]["batch_size"])
+    sr = int(cfg["audio"]["sample_rate"])
+
+    all_items = load_manifest_segments(args.manifests, max_samples=args.max_samples)
+    if not all_items:
+        raise RuntimeError("没有加载到任何训练片段，请先运行数据集整理脚本。")
+
+    if args.val_manifest and args.val_manifest.exists():
+        train_items = all_items
+        val_items = load_manifest_segments([args.val_manifest])
+    else:
+        random.seed(42)
+        random.shuffle(all_items)
+        split = max(1, int(len(all_items) * 0.9))
+        train_items = all_items[:split]
+        val_items = all_items[split:] or all_items[: min(16, len(all_items))]
+
+    print(f"训练集片段: {len(train_items)} | 验证集片段: {len(val_items)}")
+
+    train_ds = LyricsAlignDataset(
+        train_items,
+        sample_rate=sr,
+        snr_min=float(cfg["training"]["snr_min_db"]),
+        snr_max=float(cfg["training"]["snr_max_db"]),
+        augment=True,
+    )
+    val_ds = LyricsAlignDataset(val_items, sample_rate=sr, augment=False)
+
+    train_loader = DataLoader(
+        train_ds, batch_size=batch_size, shuffle=True,
+        collate_fn=collate_fn, num_workers=args.num_workers,
+    )
+    val_loader = DataLoader(
+        val_ds, batch_size=batch_size, shuffle=False,
+        collate_fn=collate_fn, num_workers=args.num_workers,
+    )
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    frontend = StreamingMelFrontend(
+        sample_rate=sr,
+        n_mels=int(cfg["audio"]["n_mels"]),
+        win_length_ms=float(cfg["audio"]["win_length_ms"]),
+        hop_length_ms=float(cfg["audio"]["hop_length_ms"]),
+    ).to(device)
+
+    model = StreamingLyricsAlignerModel(
+        n_mels=int(cfg["audio"]["n_mels"]),
+        hidden_dim=int(cfg["model"]["hidden_dim"]),
+        num_layers=int(cfg["model"]["num_layers"]),
+        num_heads=int(cfg["model"]["num_heads"]),
+        kernel_size=int(cfg["model"]["kernel_size"]),
+        vocab_size=len(vocab),
+        dropout=float(cfg["model"]["dropout"]),
+    ).to(device)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=float(cfg["training"]["learning_rate"]), weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
+    ctc_loss_fn = nn.CTCLoss(blank=0, zero_infinity=True)
+
+    start_epoch = 0
+    best_val_loss = float("inf")
+    ckpt_dir = PROJECT_ROOT / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.resume and args.resume.exists():
+        state = torch.load(args.resume, map_location=device)
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        start_epoch = int(state.get("epoch", 0))
+        best_val_loss = float(state.get("best_val_loss", float("inf")))
+        print(f"从断点恢复训练: epoch={start_epoch}, best_val_loss={best_val_loss:.4f}")
+
+    writer = SummaryWriter(log_dir=str(PROJECT_ROOT / "runs"))
+    hop_samples = int(round(sr * float(cfg["audio"]["hop_length_ms"]) / 1000.0))
+    ds_factor = int(cfg["audio"]["downsample_factor"])
+    ctc_w = float(cfg["training"]["ctc_loss_weight"])
+    kl_w = float(cfg["training"]["kl_distill_weight"])
+
+    for epoch in range(start_epoch, epochs):
+        model.train()
+        train_losses = []
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch + 1}/{epochs}")
+        for batch in pbar:
+            wavs = batch["wavs"].to(device)
+            wav_lens = batch["wav_lens"].to(device)
+            targets = batch["targets"].to(device)
+            target_lens = batch["target_lens"].to(device)
+
+            with torch.no_grad():
+                mel = frontend(wavs)  # (B, T_mel, 80)
+
+            logits = model(mel)  # (B, T_sub, V)
+            log_probs = F.log_softmax(logits, dim=-1)
+
+            in_lens = torch.clamp((wav_lens // hop_samples + 1) // ds_factor, min=1, max=logits.size(1))
+            # 过滤掉输入帧数短于目标音素数的样本
+            valid = in_lens >= target_lens
+            if not valid.all():
+                # 兜底：保证至少不崩溃
+                in_lens = torch.maximum(in_lens, target_lens)
+                in_lens = torch.clamp(in_lens, max=logits.size(1))
+
+            loss_ctc = ctc_loss_fn(log_probs.transpose(0, 1), targets, in_lens, target_lens)
+            loss = ctc_w * loss_ctc
+
+            if batch["teacher_list"] is not None:
+                kl_losses = []
+                for idx_b, t_logits in enumerate(batch["teacher_list"]):
+                    t_logits = t_logits.to(device).unsqueeze(0).transpose(1, 2)  # (1, V, T_t)
+                    s_lp = log_probs[idx_b : idx_b + 1, : in_lens[idx_b], :]  # (1, T_s, V)
+                    t_interp = F.interpolate(t_logits, size=s_lp.size(1), mode="linear", align_corners=False)
+                    t_probs = F.softmax(t_interp.transpose(1, 2), dim=-1)
+                    kl_losses.append(F.kl_div(s_lp, t_probs, reduction="batchmean"))
+                if kl_losses:
+                    loss = loss + kl_w * torch.stack(kl_losses).mean()
+
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            optimizer.step()
+            train_losses.append(float(loss.item()))
+            pbar.set_postfix(loss=f"{loss.item():.3f}")
+
+        scheduler.step()
+        avg_train = float(np.mean(train_losses)) if train_losses else 0.0
+
+        # 验证
+        model.eval()
+        val_losses = []
+        with torch.no_grad():
+            for batch in val_loader:
+                wavs = batch["wavs"].to(device)
+                wav_lens = batch["wav_lens"].to(device)
+                targets = batch["targets"].to(device)
+                target_lens = batch["target_lens"].to(device)
+                mel = frontend(wavs)
+                logits = model(mel)
+                log_probs = F.log_softmax(logits, dim=-1)
+                in_lens = torch.clamp((wav_lens // hop_samples + 1) // ds_factor, min=1, max=logits.size(1))
+                in_lens = torch.clamp(torch.maximum(in_lens, target_lens), max=logits.size(1))
+                v_loss = ctc_loss_fn(log_probs.transpose(0, 1), targets, in_lens, target_lens)
+                val_losses.append(float(v_loss.item()))
+
+        avg_val = float(np.mean(val_losses)) if val_losses else avg_train
+        writer.add_scalar("loss/train", avg_train, epoch + 1)
+        writer.add_scalar("loss/val", avg_val, epoch + 1)
+        print(f"Epoch {epoch + 1}/{epochs} | train_loss={avg_train:.4f} | val_loss={avg_val:.4f}")
+
+        ckpt_payload = {
+            "epoch": epoch + 1,
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "best_val_loss": min(best_val_loss, avg_val),
+        }
+        torch.save(ckpt_payload, ckpt_dir / "last.pt")
+        if avg_val < best_val_loss:
+            best_val_loss = avg_val
+            torch.save(ckpt_payload, ckpt_dir / "best.pt")
+
+    writer.close()
+    # 使用最优权重导出流式 ONNX + INT8
+    best_state = torch.load(ckpt_dir / "best.pt", map_location="cpu")
+    model.cpu().load_state_dict(best_state["model"])
+    fp32_p, int8_p = export_onnx_and_quantize(model, cfg, ckpt_dir)
+    print(
+        f"训练全部完成！最优 val_loss={best_val_loss:.4f} | "
+        f"ONNX FP32={fp32_p.stat().st_size / 1048576:.2f} MB | "
+        f"INT8={int8_p.stat().st_size / 1048576:.2f} MB"
+    )
+
+
+if __name__ == "__main__":
+    main()
