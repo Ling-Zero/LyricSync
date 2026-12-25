@@ -380,7 +380,8 @@ def main() -> None:
                     s_lp = log_probs[idx_b : idx_b + 1, : in_lens[idx_b], :]  # (1, T_s, V)
                     t_interp = F.interpolate(t_logits, size=s_lp.size(1), mode="linear", align_corners=False)
                     t_probs = F.softmax(t_interp.transpose(1, 2), dim=-1)
-                    kl_losses.append(F.kl_div(s_lp, t_probs, reduction="batchmean"))
+                    kl_per_frame = F.kl_div(s_lp, t_probs, reduction="none").sum(dim=-1).mean()
+                    kl_losses.append(kl_per_frame)
                 if kl_losses:
                     loss = loss + kl_w * torch.stack(kl_losses).mean()
 
