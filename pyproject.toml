@@ -1,5 +1,5 @@
 [project]
-name = "music-text-transform"
+name = "lyric-sync"
 version = "0.1.0"
 description = "Lightweight streaming word-level lyrics forced alignment model"
 readme = "README.md"
