@@ -61,12 +61,19 @@ def save_vocab(path: str | Path) -> dict[str, int]:
     return vocab
 
 
+_CACHED_G2P = None
+
+
 def _get_g2p():
-    """延迟加载 g2p_en，若离线缺少 nltk 资源则回退为字母切分。"""
+    """延迟加载 g2p_en 并缓存单例，避免循环中重复加载词典。"""
+    global _CACHED_G2P
+    if _CACHED_G2P is not None:
+        return _CACHED_G2P
     os.environ.setdefault("NLTK_ALLOW_PROXIED_URLOPEN", "1")
     try:
         from g2p_en import G2p
-        return G2p()
+        _CACHED_G2P = G2p()
+        return _CACHED_G2P
     except Exception:
         return None
 
