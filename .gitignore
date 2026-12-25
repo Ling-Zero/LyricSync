@@ -1,0 +1,23 @@
+# Local isolated environment & caches (kept inside workspace)
+.tools/
+.python/
+.uv_cache/
+.venv/
+.cache/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Data, checkpoints, logs
+data/
+checkpoints/
+runs/
+*.onnx
+*.pt
+*.pth
+*.wav
+*.mp3
+*.flac

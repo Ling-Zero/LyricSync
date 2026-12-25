@@ -1,0 +1,207 @@
+"""轻量级因果流式 Conformer 学生模型（支持训练批处理与有状态流式 ONNX 导出）。"""
+
+from __future__ import annotations
+
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class CausalDepthwiseSeparableConv1d(nn.Module):
+    """因果深度可分离卷积：仅依赖当前与历史帧，支持流式缓存。"""
+
+    def __init__(self, channels: int, kernel_size: int = 15) -> None:
+        super().__init__()
+        self.kernel_size = kernel_size
+        self.pad = kernel_size - 1
+        self.dw_conv = nn.Conv1d(
+            channels, channels, kernel_size, groups=channels, bias=False
+        )
+        self.pw_conv = nn.Conv1d(channels, channels, 1, bias=True)
+        self.norm = nn.LayerNorm(channels)
+
+    def forward(
+        self, x: torch.Tensor, cache: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # x: (B, T, C)
+        x_t = x.transpose(1, 2)  # (B, C, T)
+        if cache is None:
+            x_padded = F.pad(x_t, (self.pad, 0))
+        else:
+            x_padded = torch.cat([cache, x_t], dim=-1)
+        new_cache = x_padded[:, :, -self.pad :]
+        out = self.pw_conv(F.silu(self.dw_conv(x_padded)))
+        out = self.norm(out.transpose(1, 2))
+        return out, new_cache
+
+
+class CausalMultiHeadAttention(nn.Module):
+    """带因果/Chunk 掩码与 KV Cache 的多头自注意力。"""
+
+    def __init__(self, dim: int, num_heads: int = 4, max_cache_len: int = 150) -> None:
+        super().__init__()
+        self.dim = dim
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.max_cache_len = max_cache_len
+        self.qkv = nn.Linear(dim, dim * 3)
+        self.proj = nn.Linear(dim, dim)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        b, t, c = x.shape
+        qkv = self.qkv(x).reshape(b, t, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)  # (B, T, H, D)
+        q = q.transpose(1, 2)  # (B, H, T, D)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        if kv_cache is not None:
+            prev_k, prev_v = kv_cache
+            k = torch.cat([prev_k, k], dim=2)
+            v = torch.cat([prev_v, v], dim=2)
+            if k.size(2) > self.max_cache_len:
+                k = k[:, :, -self.max_cache_len :, :]
+                v = v[:, :, -self.max_cache_len :, :]
+
+        new_cache = (k, v)
+        total_k = k.size(2)
+        past_len = total_k - t
+
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        # 因果掩码：第 i 个 query（全局位置 past_len + i）只能看到 <= past_len + i 的 key
+        q_pos = torch.arange(past_len, past_len + t, device=x.device).unsqueeze(1)
+        k_pos = torch.arange(0, total_k, device=x.device).unsqueeze(0)
+        causal_mask = k_pos > q_pos
+        scores = scores.masked_fill(causal_mask.unsqueeze(0).unsqueeze(0), -1e4)
+
+        attn = F.softmax(scores, dim=-1)
+        out = torch.matmul(attn, v).transpose(1, 2).reshape(b, t, c)
+        return self.proj(out), new_cache
+
+
+class StreamingConformerBlock(nn.Module):
+    def __init__(self, dim: int, num_heads: int = 4, kernel_size: int = 15, dropout: float = 0.1) -> None:
+        super().__init__()
+        self.ffn1_norm = nn.LayerNorm(dim)
+        self.ffn1 = nn.Sequential(
+            nn.Linear(dim, dim * 2),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim * 2, dim),
+        )
+        self.attn_norm = nn.LayerNorm(dim)
+        self.attn = CausalMultiHeadAttention(dim, num_heads=num_heads)
+        self.conv_norm = nn.LayerNorm(dim)
+        self.conv = CausalDepthwiseSeparableConv1d(dim, kernel_size=kernel_size)
+        self.ffn2_norm = nn.LayerNorm(dim)
+        self.ffn2 = nn.Sequential(
+            nn.Linear(dim, dim * 2),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim * 2, dim),
+        )
+        self.final_norm = nn.LayerNorm(dim)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        conv_cache: torch.Tensor | None = None,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        x = x + 0.5 * self.ffn1(self.ffn1_norm(x))
+        attn_out, new_kv = self.attn(self.attn_norm(x), kv_cache=kv_cache)
+        x = x + attn_out
+        conv_out, new_conv = self.conv(self.conv_norm(x), cache=conv_cache)
+        x = x + conv_out
+        x = x + 0.5 * self.ffn2(self.ffn2_norm(x))
+        return self.final_norm(x), new_conv, new_kv
+
+
+class StreamingLyricsAlignerModel(nn.Module):
+    """端到端流式歌词对齐声学模型：2x 因果下采样 + N 层因果 Conformer + CTC Head。"""
+
+    def __init__(
+        self,
+        n_mels: int = 80,
+        hidden_dim: int = 192,
+        num_layers: int = 5,
+        num_heads: int = 4,
+        kernel_size: int = 15,
+        vocab_size: int = 101,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.num_layers = num_layers
+        # 单层步长 2 因果 1D 卷积下采样，将 10ms/帧 降为 20ms/帧
+        self.subsampling = nn.Sequential(
+            nn.Conv1d(n_mels, hidden_dim, kernel_size=3, stride=2, padding=1),
+            nn.SiLU(),
+            nn.Conv1d(hidden_dim, hidden_dim, kernel_size=3, stride=1, padding=1),
+            nn.SiLU(),
+        )
+        self.blocks = nn.ModuleList([
+            StreamingConformerBlock(
+                dim=hidden_dim,
+                num_heads=num_heads,
+                kernel_size=kernel_size,
+                dropout=dropout,
+            )
+            for _ in range(num_layers)
+        ])
+        self.ctc_head = nn.Linear(hidden_dim, vocab_size)
+
+    def forward(self, log_mel: torch.Tensor) -> torch.Tensor:
+        """
+        批处理训练前向（无历史缓存）。
+        Args:
+            log_mel: (B, T_frames, n_mels)
+        Returns:
+            logits: (B, T_sub, vocab_size)
+        """
+        x = self.subsampling(log_mel.transpose(1, 2)).transpose(1, 2)  # (B, T/2, D)
+        for block in self.blocks:
+            x, _, _ = block(x)
+        return self.ctc_head(x)
+
+    def forward_chunk(
+        self,
+        log_mel_chunk: torch.Tensor,
+        conv_caches: torch.Tensor,
+        k_caches: torch.Tensor,
+        v_caches: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        有状态流式 Chunk 前向（专用于 ONNX 导出与实时流式推理）。
+        Args:
+            log_mel_chunk: (1, T_chunk, n_mels)
+            conv_caches: (num_layers, 1, hidden_dim, kernel_size - 1)
+            k_caches: (num_layers, 1, num_heads, T_cache, head_dim)
+            v_caches: (num_layers, 1, num_heads, T_cache, head_dim)
+        """
+        x = self.subsampling(log_mel_chunk.transpose(1, 2)).transpose(1, 2)
+        new_conv_list = []
+        new_k_list = []
+        new_v_list = []
+        for idx, block in enumerate(self.blocks):
+            x, nc, (nk, nv) = block(
+                x,
+                conv_cache=conv_caches[idx],
+                kv_cache=(k_caches[idx], v_caches[idx]),
+            )
+            new_conv_list.append(nc)
+            new_k_list.append(nk)
+            new_v_list.append(nv)
+
+        logits = self.ctc_head(x)
+        return (
+            logits,
+            torch.stack(new_conv_list, dim=0),
+            torch.stack(new_k_list, dim=0),
+            torch.stack(new_v_list, dim=0),
+        )

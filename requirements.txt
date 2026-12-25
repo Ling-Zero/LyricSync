@@ -1,0 +1,31 @@
+# Core deep learning (CUDA 12.4+ compatible with RTX 4060 / CUDA 13.5 driver)
+torch
+torchaudio
+
+# Teacher model & data cleaning
+transformers
+datasets
+accelerate
+demucs
+
+# Audio & signal processing
+librosa
+soundfile
+scipy
+numpy
+
+# Text normalization & phoneme mapping
+pypinyin
+g2p-en
+cn2an
+opencc-python-reimplemented
+
+# ONNX export, quantization & CPU streaming inference
+onnx
+onnxruntime
+onnxscript
+
+# Training utilities
+tensorboard
+tqdm
+pyyaml

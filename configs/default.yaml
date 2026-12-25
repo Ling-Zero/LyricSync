@@ -1,0 +1,34 @@
+# 流式逐字歌词自动对齐默认配置
+audio:
+  sample_rate: 16000
+  n_mels: 80
+  win_length_ms: 25
+  hop_length_ms: 10
+  downsample_factor: 2  # 20ms/帧
+  use_center_bandpass: true
+  bandpass_low_hz: 300
+  bandpass_high_hz: 3400
+
+streaming:
+  chunk_size_ms: 240    # 12 帧 (20ms/帧)
+  lookahead_frames: 2   # 40ms 右侧前瞻
+  align_window_ms: 400  # 在线前向强制对齐局部回溯窗口
+
+model:
+  backbone: "causal_conformer"  # causal_conformer | dfsmn
+  num_layers: 5
+  hidden_dim: 192
+  num_heads: 4
+  kernel_size: 15
+  dropout: 0.1
+  vocab_max_size: 100
+
+training:
+  teacher_model: "facebook/wav2vec2-base"
+  snr_min_db: 0.0
+  snr_max_db: 15.0
+  ctc_loss_weight: 1.0
+  kl_distill_weight: 1.0
+  batch_size: 16
+  learning_rate: 3.0e-4
+  max_epochs: 50
