@@ -72,6 +72,7 @@ def load_segments(manifest_path: Path, max_items: int | None = None) -> list[dic
                             "audio_path": row["audio_path"],
                             "start": float(seg["start"]),
                             "end": float(seg["end"]),
+                            "duration_sec": round(dur, 3),
                             "token_ids": seg["token_ids"],
                             "is_clean_vocal": row.get("is_clean_vocal", False),
                         })
@@ -81,8 +82,11 @@ def load_segments(manifest_path: Path, max_items: int | None = None) -> list[dic
                     "audio_path": row["audio_path"],
                     "start": 0.0,
                     "end": float(row["duration_sec"]),
+                    "duration_sec": float(row["duration_sec"]),
                     "token_ids": row["token_ids"],
                     "is_clean_vocal": row.get("is_clean_vocal", False),
+                    "phn_start_time": row.get("phn_start_time"),
+                    "phn_end_time": row.get("phn_end_time"),
                 })
             if max_items and len(items) >= max_items:
                 break

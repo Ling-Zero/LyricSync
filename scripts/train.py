@@ -74,7 +74,12 @@ def load_manifest_segments(paths: list[Path], max_samples: int | None = None) ->
                                 "phn_end_time": None,
                             })
                 elif len(row.get("token_ids", [])) >= 2:
-                    dur = float(row.get("duration_sec", 0.0))
+                    if "duration_sec" in row:
+                        dur = float(row["duration_sec"])
+                    elif "end" in row and "start" in row:
+                        dur = float(row["end"]) - float(row["start"])
+                    else:
+                        dur = 0.0
                     if 1.0 <= dur <= 20.0:
                         items.append({
                             "audio_path": row["audio_path"],
