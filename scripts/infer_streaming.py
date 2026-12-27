@@ -16,7 +16,9 @@ import librosa
 import numpy as np
 import onnxruntime as ort
 import psutil
+import soundfile as sf
 import torch
+import torchaudio.functional as AF
 import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -73,6 +75,82 @@ def tokenize_lyrics_with_spans(
     return lines_meta, flat_ids
 
 
+def _load_audio_fast(
+    audio_path: Path,
+    target_sr: int,
+    offset_sec: float = 0.0,
+    duration_sec: float | None = None,
+) -> np.ndarray:
+    """优先使用 soundfile 切片读取音频，不支持格式时回退到 librosa。"""
+    try:
+        info = sf.info(str(audio_path))
+        orig_sr = int(info.samplerate)
+        start_frame = max(0, int(round(offset_sec * orig_sr)))
+        frames = -1 if duration_sec is None else max(1, int(round(duration_sec * orig_sr)))
+        wav, _ = sf.read(str(audio_path), start=start_frame, frames=frames, dtype="float32", always_2d=True)
+        wav = wav.mean(axis=1)
+        if orig_sr != target_sr and len(wav) > 0:
+            wav = AF.resample(torch.from_numpy(wav), orig_sr, target_sr).numpy()
+        return wav
+    except Exception:
+        wav, _ = librosa.load(
+            str(audio_path),
+            sr=target_sr,
+            mono=True,
+            offset=offset_sec,
+            duration=duration_sec,
+        )
+        return wav
+
+
+def _smooth_tails_with_mel_energy(
+    times: list[tuple[float, float]],
+    full_mel: np.ndarray,
+    frame_sec: float = 0.02,
+    audio_dur: float = 0.0,
+) -> list[tuple[float, float]]:
+    """
+    利用人声频段 Mel 能量包络进行在线尾音平滑延展，改善 CTC 尖峰发射导致的尾音偏短问题。
+    """
+    if not times or full_mel.shape[1] < 4:
+        return times
+
+    # full_mel: (1, T_mel, 80), 每 2 帧对应 1 个 20ms 输出帧；取中间人声核心频段 (bin 12~58)
+    mel_2d = full_mel[0]
+    n_out = mel_2d.shape[0] // 2
+    if n_out <= 0:
+        return times
+    vocal_mel = mel_2d[: n_out * 2, 12:58].reshape(n_out, 2, -1).mean(axis=(1, 2))
+    # 转为线性相对能量
+    energy = np.exp(np.clip(vocal_mel, -12.0, 12.0))
+    noise_floor = float(np.percentile(energy, 15))
+    peak_global = float(np.percentile(energy, 95))
+    base_thresh = noise_floor + 0.12 * max(0.0, peak_global - noise_floor)
+
+    out = list(times)
+    n_tok = len(out)
+    for i in range(n_tok):
+        s, e = out[i]
+        next_s = out[i + 1][0] if i + 1 < n_tok else audio_dur
+        max_end = min(audio_dur, max(e, next_s - 0.02))
+        if max_end <= e + frame_sec:
+            continue
+
+        f_start = max(0, min(n_out - 1, int(s / frame_sec)))
+        f_end = max(f_start, min(n_out - 1, int(e / frame_sec)))
+        f_limit = min(n_out - 1, int(max_end / frame_sec))
+        local_peak = float(np.max(energy[f_start : f_end + 1]))
+        thresh = max(base_thresh, local_peak * 0.22)
+
+        ext_f = f_end
+        while ext_f < f_limit and energy[ext_f + 1] >= thresh:
+            ext_f += 1
+        new_e = min(max_end, (ext_f + 1) * frame_sec)
+        if new_e > e:
+            out[i] = (s, round(new_e, 3))
+    return out
+
+
 def stream_align_audio(
     audio_path: Path,
     token_ids: list[int],
@@ -90,13 +168,7 @@ def stream_align_audio(
     返回: (token_times[(start_sec, end_sec)], audio_dur_sec, cpu_infer_sec)
     """
     sr = int(cfg["audio"]["sample_rate"])
-    wav, _ = librosa.load(
-        str(audio_path),
-        sr=sr,
-        mono=True,
-        offset=audio_offset_sec,
-        duration=audio_duration_sec,
-    )
+    wav = _load_audio_fast(audio_path, sr, offset_sec=audio_offset_sec, duration_sec=audio_duration_sec)
     audio_dur = len(wav) / sr
 
     if frontend is None:
@@ -146,7 +218,7 @@ def stream_align_audio(
         logits_2d = logits[0]
         logits_2d = logits_2d - np.max(logits_2d, axis=-1, keepdims=True)
         log_probs = logits_2d - np.log(np.sum(np.exp(logits_2d), axis=-1, keepdims=True))
-        committed.extend(aligner.step(log_probs))
+        committed.extend(aligner.step(log_probs, emit_incremental=False))
 
     committed.extend(aligner.finalize())
     elapsed = time.perf_counter() - t0
@@ -158,6 +230,7 @@ def stream_align_audio(
         e = max(s + 0.02, min(audio_dur, c.end_sec + offset_sec))
         times[c.index] = (s, e)
 
+    times = _smooth_tails_with_mel_energy(times, full_mel, frame_sec=0.02, audio_dur=audio_dur)
     return times, audio_dur, elapsed
 
 

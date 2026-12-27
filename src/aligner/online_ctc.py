@@ -35,7 +35,16 @@ class OnlineCTCAligner:
             self.ext_seq.append(tid)
             self.ext_seq.append(blank_id)
 
+        self.ext_seq_arr = np.asarray(self.ext_seq, dtype=np.int32)
         self.num_states = len(self.ext_seq)
+        # 预先计算可从 s-2 跳转过来的状态掩码（非 blank 且不同于 s-2 状态）
+        self._can_skip2 = np.zeros(self.num_states, dtype=bool)
+        if self.num_states > 2:
+            self._can_skip2[2:] = (self.ext_seq_arr[2:] != blank_id) & (
+                self.ext_seq_arr[2:] != self.ext_seq_arr[:-2]
+            )
+        self._state_indices = np.arange(self.num_states, dtype=np.int32)
+
         self.dp = np.full(self.num_states, -1e9, dtype=np.float64)
         self.dp[0] = 0.0
         if self.num_states > 1:
@@ -45,39 +54,40 @@ class OnlineCTCAligner:
         self.backpointers: list[np.ndarray] = []
         self.committed_idx = -1
 
-    def step(self, log_probs: np.ndarray) -> list[TokenTimestamp]:
+    def step(self, log_probs: np.ndarray, emit_incremental: bool = True) -> list[TokenTimestamp]:
         """
         处理单帧或一个 Chunk 的帧级 log_probs: (T_frames, vocab_size) 或 (vocab_size,)。
+        向量化 NumPy 实现，避免逐状态 Python 循环。
         """
         if log_probs.ndim == 1:
             log_probs = log_probs[None, :]
 
+        n_s = self.num_states
+        ext_arr = self.ext_seq_arr
+        can_skip2 = self._can_skip2
+        idx_arr = self._state_indices
+
         for frame_lp in log_probs:
-            new_dp = np.full(self.num_states, -1e9, dtype=np.float64)
-            bp = np.zeros(self.num_states, dtype=np.int32)
+            prev_dp = self.dp
+            best_prev = prev_dp.copy()
+            best_s = idx_arr.copy()
 
-            for s in range(self.num_states):
-                tok = self.ext_seq[s]
-                best_prev = self.dp[s]
-                best_s = s
-                if s >= 1 and self.dp[s - 1] > best_prev:
-                    best_prev = self.dp[s - 1]
-                    best_s = s - 1
-                if (
-                    s >= 2
-                    and tok != self.blank_id
-                    and tok != self.ext_seq[s - 2]
-                    and self.dp[s - 2] > best_prev
-                ):
-                    best_prev = self.dp[s - 2]
-                    best_s = s - 2
-                new_dp[s] = best_prev + float(frame_lp[tok])
-                bp[s] = best_s
+            if n_s > 1:
+                from_s1 = prev_dp[:-1] > best_prev[1:]
+                best_prev[1:] = np.where(from_s1, prev_dp[:-1], best_prev[1:])
+                best_s[1:] = np.where(from_s1, idx_arr[:-1], best_s[1:])
 
-            self.dp = new_dp
-            self.backpointers.append(bp)
+            if n_s > 2:
+                from_s2 = can_skip2[2:] & (prev_dp[:-2] > best_prev[2:])
+                best_prev[2:] = np.where(from_s2, prev_dp[:-2], best_prev[2:])
+                best_s[2:] = np.where(from_s2, idx_arr[:-2], best_s[2:])
+
+            self.dp = best_prev + frame_lp[ext_arr]
+            self.backpointers.append(best_s)
             self.frame_idx += 1
 
+        if not emit_incremental:
+            return []
         # 流式局部回溯：从当前最优状态回溯，提交已稳定越过 lookahead_frames 的音素
         return self._partial_commit()
 
