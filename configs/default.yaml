@@ -16,8 +16,8 @@ streaming:
 
 model:
   backbone: "causal_conformer"  # causal_conformer | dfsmn
-  num_layers: 5
-  hidden_dim: 192
+  num_layers: 6
+  hidden_dim: 256
   num_heads: 4
   kernel_size: 15
   dropout: 0.1

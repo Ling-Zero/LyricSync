@@ -218,6 +218,15 @@ def stream_align_audio(
         logits_2d = logits[0]
         logits_2d = logits_2d - np.max(logits_2d, axis=-1, keepdims=True)
         log_probs = logits_2d - np.log(np.sum(np.exp(logits_2d), axis=-1, keepdims=True))
+
+        # 静音/低人声能量门限：在低于人声频段均值较多的帧上轻微抑制非 blank 抢跑
+        n_sub = log_probs.shape[0]
+        if mel_chunk.shape[1] >= n_sub * 2:
+            sub_vocal_mel = mel_chunk[0, : n_sub * 2, 12:58].reshape(n_sub, 2, -1).mean(axis=(1, 2))
+            quiet_mask = sub_vocal_mel < -0.6
+            if np.any(quiet_mask):
+                log_probs[quiet_mask, 1:] -= 2.5
+
         committed.extend(aligner.step(log_probs, emit_incremental=False))
 
     committed.extend(aligner.finalize())
