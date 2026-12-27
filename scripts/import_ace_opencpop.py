@@ -32,7 +32,18 @@ def pull_split(
     for idx, row in enumerate(ds):
         if len(records) >= max_count:
             break
-        phns = [p for p in row["phn"] if p not in ("SP", "AP", "sil", "")]
+        raw_phns = row["phn"]
+        raw_starts = row["phn_start_time"]
+        raw_ends = row["phn_end_time"]
+
+        phns: list[str] = []
+        phn_starts: list[float] = []
+        phn_ends: list[float] = []
+        for p, ps, pe in zip(raw_phns, raw_starts, raw_ends):
+            if p not in ("SP", "AP", "sil", ""):
+                phns.append(p)
+                phn_starts.append(round(float(ps), 4))
+                phn_ends.append(round(float(pe), 4))
         if len(phns) < 3:
             continue
         try:
@@ -59,6 +70,8 @@ def pull_split(
             "duration_sec": round(dur, 3),
             "phonemes": phns,
             "token_ids": token_ids,
+            "phn_start_time": phn_starts,
+            "phn_end_time": phn_ends,
         })
 
     out_manifest.parent.mkdir(parents=True, exist_ok=True)

@@ -70,6 +70,8 @@ def load_manifest_segments(paths: list[Path], max_samples: int | None = None) ->
                                 "token_ids": seg["token_ids"],
                                 "is_clean_vocal": row.get("is_clean_vocal", False),
                                 "teacher_logits_path": seg.get("teacher_logits_path") or row.get("teacher_logits_path"),
+                                "phn_start_time": None,
+                                "phn_end_time": None,
                             })
                 elif len(row.get("token_ids", [])) >= 2:
                     dur = float(row.get("duration_sec", 0.0))
@@ -81,6 +83,8 @@ def load_manifest_segments(paths: list[Path], max_samples: int | None = None) ->
                             "token_ids": row["token_ids"],
                             "is_clean_vocal": row.get("is_clean_vocal", False),
                             "teacher_logits_path": row.get("teacher_logits_path"),
+                            "phn_start_time": row.get("phn_start_time"),
+                            "phn_end_time": row.get("phn_end_time"),
                         })
                 if max_samples and len(items) >= max_samples:
                     return items[:max_samples]
@@ -159,7 +163,25 @@ class LyricsAlignDataset(Dataset):
             "wav": torch.from_numpy(wav).float(),
             "token_ids": torch.tensor(item["token_ids"], dtype=torch.long),
             "teacher_logits": teacher_logits,
+            "phn_start_time": item.get("phn_start_time"),
+            "phn_end_time": item.get("phn_end_time"),
         }
+
+
+def build_frame_targets(
+    num_frames: int,
+    token_ids: torch.Tensor,
+    starts: list[float],
+    ends: list[float],
+    frame_sec: float = 0.02,
+) -> torch.Tensor:
+    """将人工音素起止时间转换为 20ms/帧 的精确帧级标签（静音帧标为 0=<blank>）。"""
+    targets = torch.zeros(num_frames, dtype=torch.long)
+    for tid, s_t, e_t in zip(token_ids.tolist(), starts, ends):
+        f_s = max(0, int(round(s_t / frame_sec)))
+        f_e = min(num_frames, max(f_s + 1, int(round(e_t / frame_sec))))
+        targets[f_s:f_e] = tid
+    return targets
 
 
 def collate_fn(batch: list[dict]) -> dict:
@@ -170,6 +192,7 @@ def collate_fn(batch: list[dict]) -> dict:
     target_lens = torch.zeros(len(batch), dtype=torch.long)
     teacher_list = []
     has_teacher = all(b["teacher_logits"] is not None for b in batch)
+    frame_meta = []
 
     for i, b in enumerate(batch):
         w = b["wav"]
@@ -179,6 +202,7 @@ def collate_fn(batch: list[dict]) -> dict:
         target_lens[i] = b["token_ids"].size(0)
         if has_teacher:
             teacher_list.append(b["teacher_logits"])
+        frame_meta.append((b["token_ids"], b["phn_start_time"], b["phn_end_time"]))
 
     return {
         "wavs": wavs,
@@ -186,6 +210,7 @@ def collate_fn(batch: list[dict]) -> dict:
         "targets": torch.cat(targets, dim=0),
         "target_lens": target_lens,
         "teacher_list": teacher_list if has_teacher else None,
+        "frame_meta": frame_meta,
     }
 
 
@@ -372,6 +397,16 @@ def main() -> None:
 
             loss_ctc = ctc_loss_fn(log_probs.transpose(0, 1), targets, in_lens, target_lens)
             loss = ctc_w * loss_ctc
+
+            # 若样本自带精确人工音素边界（如 ace-opencpop），施加帧级交叉熵强监督
+            frame_ce_losses = []
+            for idx_b, (t_ids, p_starts, p_ends) in enumerate(batch["frame_meta"]):
+                if p_starts is not None and p_ends is not None:
+                    n_f = int(in_lens[idx_b].item())
+                    f_tgt = build_frame_targets(n_f, t_ids, p_starts, p_ends).to(device)
+                    frame_ce_losses.append(F.cross_entropy(logits[idx_b, :n_f, :], f_tgt))
+            if frame_ce_losses:
+                loss = loss + 0.8 * torch.stack(frame_ce_losses).mean()
 
             if batch["teacher_list"] is not None:
                 kl_losses = []
