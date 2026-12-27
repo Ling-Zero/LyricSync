@@ -179,12 +179,16 @@ def main() -> None:
             conf = -float(loss.item()) / max(len(item["token_ids"]), 1)
 
             safe_id = item["id"].replace("/", "_").replace("#", "_")
-            post_path = args.teacher_dir / f"{safe_id}.npy"
+            post_path = (args.teacher_dir / f"{safe_id}.npy").resolve()
             np.save(post_path, logits.squeeze(0).half().cpu().numpy())
 
             item_copy = dict(item)
             item_copy["confidence"] = round(conf, 4)
-            item_copy["teacher_logits_path"] = str(post_path.relative_to(PROJECT_ROOT)).replace("\\", "/")
+            try:
+                rel_post = post_path.relative_to(PROJECT_ROOT.resolve())
+            except ValueError:
+                rel_post = post_path
+            item_copy["teacher_logits_path"] = str(rel_post).replace("\\", "/")
             scored_items.append(item_copy)
 
     scored_items.sort(key=lambda x: x["confidence"], reverse=True)
