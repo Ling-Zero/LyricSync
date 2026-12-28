@@ -48,10 +48,12 @@ def _process_pair(
 ) -> tuple[dict | None, float]:
     wp = jp[:-5] + ".wav"
     try:
-        local_json = Path(
+        cand_json = out_dir / jp
+        cand_wav = out_dir / wp
+        local_json = cand_json if cand_json.exists() else Path(
             hf_hub_download(repo_id, filename=jp, repo_type="dataset", local_dir=str(out_dir))
         )
-        local_wav = Path(
+        local_wav = cand_wav if cand_wav.exists() else Path(
             hf_hub_download(repo_id, filename=wp, repo_type="dataset", local_dir=str(out_dir))
         )
         items = json.loads(local_json.read_text(encoding="utf-8"))
