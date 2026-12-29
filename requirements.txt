@@ -11,6 +11,7 @@ demucs
 # Audio & signal processing
 librosa
 soundfile
+soundcard>=0.4.0
 scipy
 numpy
 
