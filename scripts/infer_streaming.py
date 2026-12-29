@@ -108,6 +108,7 @@ def _smooth_tails_with_mel_energy(
     full_mel: np.ndarray,
     frame_sec: float = 0.02,
     audio_dur: float = 0.0,
+    max_tail_ext_sec: float = 1.2,
 ) -> list[tuple[float, float]]:
     """
     利用人声频段 Mel 能量包络进行在线尾音平滑延展，改善 CTC 尖峰发射导致的尾音偏短问题。
@@ -132,7 +133,7 @@ def _smooth_tails_with_mel_energy(
     for i in range(n_tok):
         s, e = out[i]
         next_s = out[i + 1][0] if i + 1 < n_tok else audio_dur
-        max_end = min(audio_dur, max(e, next_s - 0.02))
+        max_end = min(audio_dur, e + max_tail_ext_sec, max(e, next_s - 0.02))
         if max_end <= e + frame_sec:
             continue
 
