@@ -146,6 +146,12 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=8, help="并发下载线程数")
     parser.add_argument("--endpoint", type=str, default="https://huggingface.co")
     parser.add_argument(
+        "--download-dir",
+        type=Path,
+        default=PROJECT_ROOT / "data" / "downloads" / "gtsinger",
+        help="GTSinger 音频与标注下载目录",
+    )
+    parser.add_argument(
         "--out-manifest",
         type=Path,
         default=PROJECT_ROOT / "data" / "manifests" / "gtsinger_train.jsonl",
@@ -154,7 +160,7 @@ def main() -> None:
 
     os.environ["HF_ENDPOINT"] = args.endpoint
     vocab = save_vocab(PROJECT_ROOT / "data" / "manifests" / "vocab.json")
-    out_dir = PROJECT_ROOT / "data" / "downloads" / "gtsinger"
+    out_dir = args.download_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
     api = HfApi(endpoint=args.endpoint)

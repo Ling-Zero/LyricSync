@@ -110,32 +110,41 @@ class LyricsAlignDataset(Dataset):
         self.snr_min = snr_min
         self.snr_max = snr_max
         self.augment = augment
+        self.bg_pool = [it for it in items if not it.get("is_clean_vocal", False)] or items
 
     def __len__(self) -> int:
         return len(self.items)
 
-    def _mix_background(self, wav: np.ndarray) -> np.ndarray:
-        """若为纯干声训练样本，随机从数据集中抽取一段音频混合作为抗伴奏/噪声增强。"""
-        if not self.augment or len(self.items) < 2:
-            return wav
-        bg_item = random.choice(self.items)
+    def _sample_bg_wav(self, target_len: int) -> np.ndarray | None:
+        if not self.bg_pool:
+            return None
+        bg_item = random.choice(self.bg_pool)
         try:
             bg_wav, _ = librosa.load(
                 str(PROJECT_ROOT / bg_item["audio_path"]),
                 sr=self.sr,
                 mono=True,
                 offset=bg_item["start"],
-                duration=min(len(wav) / self.sr, bg_item["end"] - bg_item["start"]),
+                duration=min(target_len / self.sr + 0.5, bg_item["end"] - bg_item["start"]),
             )
         except Exception:
-            return wav
+            return None
         if len(bg_wav) < 100:
-            return wav
-        if len(bg_wav) < len(wav):
-            reps = int(np.ceil(len(wav) / len(bg_wav)))
-            bg_wav = np.tile(bg_wav, reps)[: len(wav)]
+            return None
+        if len(bg_wav) < target_len:
+            reps = int(np.ceil(target_len / len(bg_wav)))
+            bg_wav = np.tile(bg_wav, reps)[:target_len]
         else:
-            bg_wav = bg_wav[: len(wav)]
+            bg_wav = bg_wav[:target_len]
+        return bg_wav.astype(np.float32)
+
+    def _mix_background(self, wav: np.ndarray) -> np.ndarray:
+        """若为纯干声训练样本，随机从数据集中抽取一段音频混合作为抗伴奏/噪声增强。"""
+        if not self.augment or len(self.items) < 2:
+            return wav
+        bg_wav = self._sample_bg_wav(len(wav))
+        if bg_wav is None:
+            return wav
 
         sig_rms = np.sqrt(np.mean(wav ** 2)) + 1e-8
         bg_rms = np.sqrt(np.mean(bg_wav ** 2)) + 1e-8
@@ -147,6 +156,33 @@ class LyricsAlignDataset(Dataset):
             mixed = mixed * (0.99 / peak)
         return mixed.astype(np.float32)
 
+    def _pad_accompaniment_edge(
+        self,
+        wav: np.ndarray,
+        p_starts: list[float],
+        p_ends: list[float],
+    ) -> tuple[np.ndarray, list[float], list[float]]:
+        """随机在干声首部或尾部拼入 2~5 秒纯伴奏负样本，使模型学会前奏不抢跑、尾奏不拖长。"""
+        pad_sec = random.uniform(2.0, 5.0)
+        pad_len = int(round(pad_sec * self.sr))
+        pad_wav = self._sample_bg_wav(pad_len)
+        if pad_wav is None:
+            return wav, p_starts, p_ends
+
+        sig_rms = np.sqrt(np.mean(wav ** 2)) + 1e-8
+        pad_rms = np.sqrt(np.mean(pad_wav ** 2)) + 1e-8
+        scale = (sig_rms * random.uniform(0.15, 0.45)) / pad_rms
+        pad_wav = np.clip(pad_wav * scale, -0.95, 0.95).astype(np.float32)
+
+        if random.random() < 0.5:
+            # 拼到开头（前奏），人工音素边界整体后移 pad_sec
+            new_wav = np.concatenate([pad_wav, wav])
+            new_s = [round(t + pad_sec, 4) for t in p_starts]
+            new_e = [round(t + pad_sec, 4) for t in p_ends]
+            return new_wav, new_s, new_e
+        # 拼到末尾（尾奏），音素边界不变，尾奏帧自动监督为 <blank>
+        return np.concatenate([wav, pad_wav]), p_starts, p_ends
+
     def __getitem__(self, idx: int) -> dict:
         item = self.items[idx]
         wav, _ = librosa.load(
@@ -156,8 +192,13 @@ class LyricsAlignDataset(Dataset):
             offset=item["start"],
             duration=item["end"] - item["start"],
         )
+        p_starts = item.get("phn_start_time")
+        p_ends = item.get("phn_end_time")
+
         if item.get("is_clean_vocal", False) and self.augment:
             wav = self._mix_background(wav)
+            if p_starts is not None and p_ends is not None and random.random() < 0.25:
+                wav, p_starts, p_ends = self._pad_accompaniment_edge(wav, p_starts, p_ends)
 
         teacher_logits = None
         tlp = item.get("teacher_logits_path")
@@ -168,8 +209,8 @@ class LyricsAlignDataset(Dataset):
             "wav": torch.from_numpy(wav).float(),
             "token_ids": torch.tensor(item["token_ids"], dtype=torch.long),
             "teacher_logits": teacher_logits,
-            "phn_start_time": item.get("phn_start_time"),
-            "phn_end_time": item.get("phn_end_time"),
+            "phn_start_time": p_starts,
+            "phn_end_time": p_ends,
         }
 
 
@@ -292,6 +333,8 @@ def main() -> None:
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--ckpt-dir", type=Path, default=PROJECT_ROOT / "checkpoints")
+    parser.add_argument("--log-dir", type=Path, default=PROJECT_ROOT / "runs")
     args = parser.parse_args()
 
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
@@ -359,7 +402,7 @@ def main() -> None:
 
     start_epoch = 0
     best_val_loss = float("inf")
-    ckpt_dir = PROJECT_ROOT / "checkpoints"
+    ckpt_dir = args.ckpt_dir
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     if args.resume and args.resume.exists():
@@ -370,7 +413,7 @@ def main() -> None:
         best_val_loss = float(state.get("best_val_loss", float("inf")))
         print(f"从断点恢复训练: epoch={start_epoch}, best_val_loss={best_val_loss:.4f}")
 
-    writer = SummaryWriter(log_dir=str(PROJECT_ROOT / "runs"))
+    writer = SummaryWriter(log_dir=str(args.log_dir))
     hop_samples = int(round(sr * float(cfg["audio"]["hop_length_ms"]) / 1000.0))
     ds_factor = int(cfg["audio"]["downsample_factor"])
     ctc_w = float(cfg["training"]["ctc_loss_weight"])

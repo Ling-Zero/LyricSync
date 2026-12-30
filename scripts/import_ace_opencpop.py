@@ -86,21 +86,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="流式拉取 espnet/ace-opencpop-segments 中文数据集")
     parser.add_argument("--train-count", type=int, default=2500)
     parser.add_argument("--test-count", type=int, default=150)
+    parser.add_argument("--out-dir", type=Path, default=PROJECT_ROOT / "data")
     args = parser.parse_args()
 
     vocab = save_vocab(PROJECT_ROOT / "data" / "manifests" / "vocab.json")
     pull_split(
         "train",
         args.train_count,
-        PROJECT_ROOT / "data" / "ace_opencpop" / "train_wavs",
-        PROJECT_ROOT / "data" / "manifests" / "ace_opencpop_train.jsonl",
+        args.out_dir / "ace_opencpop" / "train_wavs",
+        args.out_dir / "manifests" / "ace_opencpop_train.jsonl",
         vocab,
     )
     pull_split(
         "test",
         args.test_count,
-        PROJECT_ROOT / "data" / "ace_opencpop" / "test_wavs",
-        PROJECT_ROOT / "data" / "manifests" / "dev_zh_unseen.jsonl",
+        args.out_dir / "ace_opencpop" / "test_wavs",
+        args.out_dir / "manifests" / "dev_zh_unseen.jsonl",
         vocab,
     )
 
