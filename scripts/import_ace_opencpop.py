@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import sys
 from pathlib import Path
 
 import soundfile as sf
-from datasets import load_dataset
+from datasets import Audio, load_dataset
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -26,6 +27,7 @@ def pull_split(
 ) -> None:
     out_wav_dir.mkdir(parents=True, exist_ok=True)
     ds = load_dataset("espnet/ace-opencpop-segments", split=split_name, streaming=True)
+    ds = ds.cast_column("audio", Audio(decode=False))
     records: list[dict] = []
     total_sec = 0.0
 
@@ -47,8 +49,14 @@ def pull_split(
         if len(phns) < 3:
             continue
         try:
-            wav_arr = row["audio"]["array"]
-            sr = int(row["audio"]["sampling_rate"])
+            audio_obj = row["audio"]
+            if "bytes" in audio_obj and audio_obj["bytes"] is not None:
+                wav_arr, sr = sf.read(io.BytesIO(audio_obj["bytes"]), dtype="float32")
+            elif "path" in audio_obj and audio_obj["path"]:
+                wav_arr, sr = sf.read(audio_obj["path"], dtype="float32")
+            else:
+                wav_arr = audio_obj["array"]
+                sr = int(audio_obj["sampling_rate"])
         except Exception:
             continue
         dur = len(wav_arr) / sr
