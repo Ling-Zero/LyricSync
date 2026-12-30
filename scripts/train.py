@@ -398,8 +398,7 @@ def main() -> None:
     )
     val_loader = DataLoader(
         val_ds, batch_size=batch_size, shuffle=False,
-        collate_fn=collate_fn, num_workers=args.num_workers,
-        persistent_workers=(args.num_workers > 0),
+        collate_fn=collate_fn, num_workers=0,
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
