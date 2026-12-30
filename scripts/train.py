@@ -15,9 +15,11 @@ from pathlib import Path
 
 import librosa
 import numpy as np
+import soundfile as sf
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torchaudio.functional as AF
 import yaml
 from onnxruntime.quantization import QuantType, quantize_dynamic
 from torch.utils.data import DataLoader, Dataset
@@ -96,6 +98,23 @@ def load_manifest_segments(paths: list[Path], max_samples: int | None = None) ->
     return items
 
 
+def _load_wav_fast(path: Path, target_sr: int, offset: float, duration: float) -> np.ndarray:
+    """优先使用 soundfile 切片读取音频，不支持格式时回退到 librosa。"""
+    try:
+        info = sf.info(str(path))
+        orig_sr = int(info.samplerate)
+        start_f = max(0, int(round(offset * orig_sr)))
+        frames = max(1, int(round(duration * orig_sr)))
+        wav, _ = sf.read(str(path), start=start_f, frames=frames, dtype="float32", always_2d=True)
+        wav = wav.mean(axis=1)
+        if orig_sr != target_sr and len(wav) > 0:
+            wav = AF.resample(torch.from_numpy(wav), orig_sr, target_sr).numpy()
+        return wav.astype(np.float32)
+    except Exception:
+        wav, _ = librosa.load(str(path), sr=target_sr, mono=True, offset=offset, duration=duration)
+        return wav.astype(np.float32)
+
+
 class LyricsAlignDataset(Dataset):
     def __init__(
         self,
@@ -110,33 +129,37 @@ class LyricsAlignDataset(Dataset):
         self.snr_min = snr_min
         self.snr_max = snr_max
         self.augment = augment
-        self.bg_pool = [it for it in items if not it.get("is_clean_vocal", False)] or items
+        self.bg_wav_cache: list[np.ndarray] = []
+
+        if self.augment and items:
+            bg_pool = [it for it in items if not it.get("is_clean_vocal", False)] or items
+            rng = random.Random(42)
+            sample_pool = rng.sample(bg_pool, min(64, len(bg_pool)))
+            for bg_item in sample_pool:
+                try:
+                    w = _load_wav_fast(
+                        PROJECT_ROOT / bg_item["audio_path"],
+                        self.sr,
+                        offset=bg_item["start"],
+                        duration=min(6.0, max(1.0, bg_item["end"] - bg_item["start"])),
+                    )
+                    if len(w) >= self.sr:
+                        self.bg_wav_cache.append(w)
+                except Exception:
+                    continue
 
     def __len__(self) -> int:
         return len(self.items)
 
     def _sample_bg_wav(self, target_len: int) -> np.ndarray | None:
-        if not self.bg_pool:
+        if not self.bg_wav_cache:
             return None
-        bg_item = random.choice(self.bg_pool)
-        try:
-            bg_wav, _ = librosa.load(
-                str(PROJECT_ROOT / bg_item["audio_path"]),
-                sr=self.sr,
-                mono=True,
-                offset=bg_item["start"],
-                duration=min(target_len / self.sr + 0.5, bg_item["end"] - bg_item["start"]),
-            )
-        except Exception:
-            return None
-        if len(bg_wav) < 100:
-            return None
+        bg_wav = random.choice(self.bg_wav_cache)
         if len(bg_wav) < target_len:
             reps = int(np.ceil(target_len / len(bg_wav)))
-            bg_wav = np.tile(bg_wav, reps)[:target_len]
-        else:
-            bg_wav = bg_wav[:target_len]
-        return bg_wav.astype(np.float32)
+            return np.tile(bg_wav, reps)[:target_len]
+        start = random.randint(0, len(bg_wav) - target_len)
+        return bg_wav[start : start + target_len]
 
     def _mix_background(self, wav: np.ndarray) -> np.ndarray:
         """若为纯干声训练样本，随机从数据集中抽取一段音频混合作为抗伴奏/噪声增强。"""
@@ -185,10 +208,9 @@ class LyricsAlignDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict:
         item = self.items[idx]
-        wav, _ = librosa.load(
-            str(PROJECT_ROOT / item["audio_path"]),
-            sr=self.sr,
-            mono=True,
+        wav = _load_wav_fast(
+            PROJECT_ROOT / item["audio_path"],
+            self.sr,
             offset=item["start"],
             duration=item["end"] - item["start"],
         )
@@ -372,10 +394,12 @@ def main() -> None:
     train_loader = DataLoader(
         train_ds, batch_size=batch_size, shuffle=True,
         collate_fn=collate_fn, num_workers=args.num_workers,
+        persistent_workers=(args.num_workers > 0),
     )
     val_loader = DataLoader(
         val_ds, batch_size=batch_size, shuffle=False,
         collate_fn=collate_fn, num_workers=args.num_workers,
+        persistent_workers=(args.num_workers > 0),
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
