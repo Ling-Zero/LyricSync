@@ -120,9 +120,10 @@ class LyricsAlignDataset(Dataset):
         self,
         items: list[dict],
         sample_rate: int = 16000,
-        snr_min: float = 0.0,
-        snr_max: float = 15.0,
+        snr_min: float = -2.0,
+        snr_max: float = 12.0,
         augment: bool = True,
+        accompaniment_dir: Path | None = None,
     ) -> None:
         self.items = items
         self.sr = sample_rate
@@ -132,21 +133,41 @@ class LyricsAlignDataset(Dataset):
         self.bg_wav_cache: list[np.ndarray] = []
 
         if self.augment and items:
-            bg_pool = [it for it in items if not it.get("is_clean_vocal", False)] or items
             rng = random.Random(42)
-            sample_pool = rng.sample(bg_pool, min(64, len(bg_pool)))
-            for bg_item in sample_pool:
-                try:
-                    w = _load_wav_fast(
-                        PROJECT_ROOT / bg_item["audio_path"],
-                        self.sr,
-                        offset=bg_item["start"],
-                        duration=min(6.0, max(1.0, bg_item["end"] - bg_item["start"])),
-                    )
-                    if len(w) >= self.sr:
-                        self.bg_wav_cache.append(w)
-                except Exception:
-                    continue
+            # 优先使用 Demucs 分离出的纯无人声伴奏轨 (no_vocals.wav)，避免混入其他歌手人声
+            no_vocal_files: list[Path] = []
+            if accompaniment_dir and accompaniment_dir.exists():
+                no_vocal_files = sorted(accompaniment_dir.rglob("no_vocals.wav"))
+
+            if no_vocal_files:
+                for nv_path in no_vocal_files:
+                    try:
+                        info = sf.info(str(nv_path))
+                        dur = float(info.duration)
+                        # 每首伴奏随机抽取最多 4 个 8 秒片段，构建纯伴奏池
+                        n_slices = min(4, max(1, int(dur // 20)))
+                        for _ in range(n_slices):
+                            offset = rng.uniform(0.0, max(0.0, dur - 8.0))
+                            w = _load_wav_fast(nv_path, self.sr, offset=offset, duration=min(8.0, dur))
+                            if len(w) >= self.sr * 2 and float(np.sqrt(np.mean(w ** 2))) > 1e-4:
+                                self.bg_wav_cache.append(w)
+                    except Exception:
+                        continue
+            if not self.bg_wav_cache:
+                bg_pool = [it for it in items if not it.get("is_clean_vocal", False)] or items
+                sample_pool = rng.sample(bg_pool, min(64, len(bg_pool)))
+                for bg_item in sample_pool:
+                    try:
+                        w = _load_wav_fast(
+                            PROJECT_ROOT / bg_item["audio_path"],
+                            self.sr,
+                            offset=bg_item["start"],
+                            duration=min(6.0, max(1.0, bg_item["end"] - bg_item["start"])),
+                        )
+                        if len(w) >= self.sr:
+                            self.bg_wav_cache.append(w)
+                    except Exception:
+                        continue
 
     def __len__(self) -> int:
         return len(self.items)
@@ -218,7 +239,8 @@ class LyricsAlignDataset(Dataset):
         p_ends = item.get("phn_end_time")
 
         if item.get("is_clean_vocal", False) and self.augment:
-            wav = self._mix_background(wav)
+            if random.random() < 0.90:
+                wav = self._mix_background(wav)
             if p_starts is not None and p_ends is not None and random.random() < 0.25:
                 wav, p_starts, p_ends = self._pad_accompaniment_edge(wav, p_starts, p_ends)
 
@@ -258,8 +280,7 @@ def collate_fn(batch: list[dict]) -> dict:
     wav_lens = torch.zeros(len(batch), dtype=torch.long)
     targets = []
     target_lens = torch.zeros(len(batch), dtype=torch.long)
-    teacher_list = []
-    has_teacher = all(b["teacher_logits"] is not None for b in batch)
+    teacher_list: list[torch.Tensor | None] = []
     frame_meta = []
 
     for i, b in enumerate(batch):
@@ -268,8 +289,7 @@ def collate_fn(batch: list[dict]) -> dict:
         wav_lens[i] = w.size(0)
         targets.append(b["token_ids"])
         target_lens[i] = b["token_ids"].size(0)
-        if has_teacher:
-            teacher_list.append(b["teacher_logits"])
+        teacher_list.append(b["teacher_logits"])
         frame_meta.append((b["token_ids"], b["phn_start_time"], b["phn_end_time"]))
 
     return {
@@ -277,7 +297,7 @@ def collate_fn(batch: list[dict]) -> dict:
         "wav_lens": wav_lens,
         "targets": torch.cat(targets, dim=0),
         "target_lens": target_lens,
-        "teacher_list": teacher_list if has_teacher else None,
+        "teacher_list": teacher_list,
         "frame_meta": frame_meta,
     }
 
@@ -354,6 +374,9 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--init-weights", type=Path, default=None, help="仅加载模型权重用于新轮微调（重置优化器与学习率）")
+    parser.add_argument("--lr", type=float, default=None, help="覆盖配置文件中的学习率")
+    parser.add_argument("--accompaniment-dir", type=Path, default=PROJECT_ROOT / "data" / "vocals" / "htdemucs")
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--ckpt-dir", type=Path, default=PROJECT_ROOT / "checkpoints")
     parser.add_argument("--log-dir", type=Path, default=PROJECT_ROOT / "runs")
@@ -385,10 +408,12 @@ def main() -> None:
     train_ds = LyricsAlignDataset(
         train_items,
         sample_rate=sr,
-        snr_min=float(cfg["training"]["snr_min_db"]),
-        snr_max=float(cfg["training"]["snr_max_db"]),
+        snr_min=-2.0,
+        snr_max=12.0,
         augment=True,
+        accompaniment_dir=args.accompaniment_dir,
     )
+    print(f"伴奏/背景缓存片段数: {len(train_ds.bg_wav_cache)}")
     val_ds = LyricsAlignDataset(val_items, sample_rate=sr, augment=False)
 
     train_loader = DataLoader(
@@ -419,7 +444,8 @@ def main() -> None:
         dropout=float(cfg["model"]["dropout"]),
     ).to(device)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=float(cfg["training"]["learning_rate"]), weight_decay=1e-4)
+    lr = float(args.lr) if args.lr is not None else float(cfg["training"]["learning_rate"])
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
     ctc_loss_fn = nn.CTCLoss(blank=0, zero_infinity=True)
 
@@ -435,6 +461,10 @@ def main() -> None:
         start_epoch = int(state.get("epoch", 0))
         best_val_loss = float(state.get("best_val_loss", float("inf")))
         print(f"从断点恢复训练: epoch={start_epoch}, best_val_loss={best_val_loss:.4f}")
+    elif args.init_weights and args.init_weights.exists():
+        state = torch.load(args.init_weights, map_location=device)
+        model.load_state_dict(state["model"])
+        print(f"已加载预训练权重进行微调: {args.init_weights} (lr={lr})")
 
     writer = SummaryWriter(log_dir=str(args.log_dir))
     hop_samples = int(round(sr * float(cfg["audio"]["hop_length_ms"]) / 1000.0))
@@ -454,6 +484,14 @@ def main() -> None:
 
             with torch.no_grad():
                 mel = frontend(wavs)  # (B, T_mel, 80)
+                # SpecAugment: 轻度频域与时域遮挡，增强强伴奏遮挡鲁棒性
+                if mel.size(1) > 30:
+                    f_w = random.randint(1, 10)
+                    f_0 = random.randint(0, mel.size(2) - f_w)
+                    mel[:, :, f_0 : f_0 + f_w] = 0.0
+                    t_w = random.randint(1, min(15, mel.size(1) // 6))
+                    t_0 = random.randint(0, mel.size(1) - t_w)
+                    mel[:, t_0 : t_0 + t_w, :] = 0.0
 
             logits = model(mel)  # (B, T_sub, V)
             log_probs = F.log_softmax(logits, dim=-1)
@@ -479,9 +517,11 @@ def main() -> None:
             if frame_ce_losses:
                 loss = loss + 0.8 * torch.stack(frame_ce_losses).mean()
 
-            if batch["teacher_list"] is not None:
+            if batch["teacher_list"]:
                 kl_losses = []
                 for idx_b, t_logits in enumerate(batch["teacher_list"]):
+                    if t_logits is None:
+                        continue
                     t_logits = t_logits.to(device).unsqueeze(0).transpose(1, 2)  # (1, V, T_t)
                     s_lp = log_probs[idx_b : idx_b + 1, : in_lens[idx_b], :]  # (1, T_s, V)
                     t_interp = F.interpolate(t_logits, size=s_lp.size(1), mode="linear", align_corners=False)
