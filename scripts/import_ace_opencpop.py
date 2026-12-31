@@ -69,12 +69,16 @@ def pull_split(
 
         token_ids = [vocab.get(p, vocab["<unk>"]) for p in phns]
         total_sec += dur
+        try:
+            rel_wav = str(wav_path.resolve().relative_to(PROJECT_ROOT.resolve())).replace("\\", "/")
+        except ValueError:
+            rel_wav = str(wav_path).replace("\\", "/")
         records.append({
             "id": row["segment_id"],
             "dataset": "ace-opencpop",
             "language": "zh",
             "is_clean_vocal": True,
-            "audio_path": str(wav_path.relative_to(PROJECT_ROOT)).replace("\\", "/"),
+            "audio_path": rel_wav,
             "duration_sec": round(dur, 3),
             "phonemes": phns,
             "token_ids": token_ids,
