@@ -1,0 +1,35 @@
+# Round 6 高精度流式对齐配置：160ms Chunk-Causal 前瞻 + 8层320维 + 带伴奏强鲁棒性
+audio:
+  sample_rate: 16000
+  n_mels: 80
+  win_length_ms: 25
+  hop_length_ms: 10
+  downsample_factor: 2  # 20ms/帧
+  use_center_bandpass: true
+  bandpass_low_hz: 300
+  bandpass_high_hz: 3400
+
+streaming:
+  chunk_size_ms: 160    # 8 帧 (20ms/帧)，与模型 chunk_frames=8 严格一致
+  lookahead_frames: 8   # chunk 内右侧前瞻
+  align_window_ms: 400
+
+model:
+  backbone: "causal_conformer"
+  num_layers: 8
+  hidden_dim: 320
+  num_heads: 4
+  kernel_size: 15
+  chunk_frames: 8       # 8 个下采样帧 (160ms) chunk-causal attention
+  dropout: 0.1
+  vocab_max_size: 100
+
+training:
+  teacher_model: "facebook/wav2vec2-base"
+  snr_min_db: -2.0
+  snr_max_db: 14.0
+  ctc_loss_weight: 1.0
+  kl_distill_weight: 1.0
+  batch_size: 24
+  learning_rate: 5.0e-4
+  max_epochs: 35

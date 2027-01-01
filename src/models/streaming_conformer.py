@@ -39,12 +39,13 @@ class CausalDepthwiseSeparableConv1d(nn.Module):
 class CausalMultiHeadAttention(nn.Module):
     """带因果/Chunk 掩码与 KV Cache 的多头自注意力。"""
 
-    def __init__(self, dim: int, num_heads: int = 4, max_cache_len: int = 150) -> None:
+    def __init__(self, dim: int, num_heads: int = 4, max_cache_len: int = 150, chunk_frames: int = 1) -> None:
         super().__init__()
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.max_cache_len = max_cache_len
+        self.chunk_frames = max(1, int(chunk_frames))
         self.qkv = nn.Linear(dim, dim * 3)
         self.proj = nn.Linear(dim, dim)
 
@@ -73,11 +74,19 @@ class CausalMultiHeadAttention(nn.Module):
         past_len = total_k - t
 
         scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        # 因果掩码：第 i 个 query（全局位置 past_len + i）只能看到 <= past_len + i 的 key
-        q_pos = torch.arange(past_len, past_len + t, device=x.device).unsqueeze(1)
-        k_pos = torch.arange(0, total_k, device=x.device).unsqueeze(0)
-        causal_mask = k_pos > q_pos
-        scores = scores.masked_fill(causal_mask.unsqueeze(0).unsqueeze(0), -1e4)
+        # 因果/Chunk 掩码：chunk_frames=1 为严格因果；>1 时同一 chunk 内可互相看到（流式 chunk 推理时当前 chunk 无未来帧，无需未来掩码）
+        if self.chunk_frames > 1:
+            if kv_cache is None:
+                q_pos = torch.arange(past_len, past_len + t, device=x.device).unsqueeze(1)
+                k_pos = torch.arange(0, total_k, device=x.device).unsqueeze(0)
+                q_blk = torch.div(q_pos, self.chunk_frames, rounding_mode="floor")
+                k_blk = torch.div(k_pos, self.chunk_frames, rounding_mode="floor")
+                scores = scores.masked_fill((k_blk > q_blk).unsqueeze(0).unsqueeze(0), -1e4)
+        else:
+            q_pos = torch.arange(past_len, past_len + t, device=x.device).unsqueeze(1)
+            k_pos = torch.arange(0, total_k, device=x.device).unsqueeze(0)
+            causal_mask = k_pos > q_pos
+            scores = scores.masked_fill(causal_mask.unsqueeze(0).unsqueeze(0), -1e4)
 
         attn = F.softmax(scores, dim=-1)
         out = torch.matmul(attn, v).transpose(1, 2).reshape(b, t, c)
@@ -85,7 +94,7 @@ class CausalMultiHeadAttention(nn.Module):
 
 
 class StreamingConformerBlock(nn.Module):
-    def __init__(self, dim: int, num_heads: int = 4, kernel_size: int = 15, dropout: float = 0.1) -> None:
+    def __init__(self, dim: int, num_heads: int = 4, kernel_size: int = 15, dropout: float = 0.1, chunk_frames: int = 1) -> None:
         super().__init__()
         self.ffn1_norm = nn.LayerNorm(dim)
         self.ffn1 = nn.Sequential(
@@ -95,7 +104,7 @@ class StreamingConformerBlock(nn.Module):
             nn.Linear(dim * 2, dim),
         )
         self.attn_norm = nn.LayerNorm(dim)
-        self.attn = CausalMultiHeadAttention(dim, num_heads=num_heads)
+        self.attn = CausalMultiHeadAttention(dim, num_heads=num_heads, chunk_frames=chunk_frames)
         self.conv_norm = nn.LayerNorm(dim)
         self.conv = CausalDepthwiseSeparableConv1d(dim, kernel_size=kernel_size)
         self.ffn2_norm = nn.LayerNorm(dim)
@@ -134,10 +143,12 @@ class StreamingLyricsAlignerModel(nn.Module):
         kernel_size: int = 15,
         vocab_size: int = 101,
         dropout: float = 0.1,
+        chunk_frames: int = 1,
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
         self.num_layers = num_layers
+        self.chunk_frames = max(1, int(chunk_frames))
         # 单层步长 2 因果 1D 卷积下采样，将 10ms/帧 降为 20ms/帧
         self.subsampling = nn.Sequential(
             nn.Conv1d(n_mels, hidden_dim, kernel_size=3, stride=2, padding=1),
@@ -151,6 +162,7 @@ class StreamingLyricsAlignerModel(nn.Module):
                 num_heads=num_heads,
                 kernel_size=kernel_size,
                 dropout=dropout,
+                chunk_frames=self.chunk_frames,
             )
             for _ in range(num_layers)
         ])

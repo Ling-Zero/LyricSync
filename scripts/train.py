@@ -239,7 +239,7 @@ class LyricsAlignDataset(Dataset):
         p_ends = item.get("phn_end_time")
 
         if item.get("is_clean_vocal", False) and self.augment:
-            if random.random() < 0.90:
+            if random.random() < 0.80:
                 wav = self._mix_background(wav)
             if p_starts is not None and p_ends is not None and random.random() < 0.25:
                 wav, p_starts, p_ends = self._pad_accompaniment_edge(wav, p_starts, p_ends)
@@ -319,6 +319,7 @@ def export_onnx_and_quantize(
         kernel_size=int(cfg["model"]["kernel_size"]),
         vocab_size=model.ctc_head.out_features,
         dropout=0.0,
+        chunk_frames=int(cfg["model"].get("chunk_frames", 1)),
     )
     cpu_model.load_state_dict(model.state_dict())
     cpu_model.eval()
@@ -442,6 +443,7 @@ def main() -> None:
         kernel_size=int(cfg["model"]["kernel_size"]),
         vocab_size=len(vocab),
         dropout=float(cfg["model"]["dropout"]),
+        chunk_frames=int(cfg["model"].get("chunk_frames", 1)),
     ).to(device)
 
     lr = float(args.lr) if args.lr is not None else float(cfg["training"]["learning_rate"])
