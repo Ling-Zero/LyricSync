@@ -449,6 +449,8 @@ def main() -> None:
     lr = float(args.lr) if args.lr is not None else float(cfg["training"]["learning_rate"])
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
+    warmup_steps = min(1000, max(100, len(train_loader)))
+    global_step = 0
     ctc_loss_fn = nn.CTCLoss(blank=0, zero_infinity=True)
 
     start_epoch = 0
@@ -479,6 +481,11 @@ def main() -> None:
         train_losses = []
         pbar = tqdm(train_loader, desc=f"Epoch {epoch + 1}/{epochs}")
         for batch in pbar:
+            if global_step < warmup_steps:
+                scale = float(global_step + 1) / float(warmup_steps)
+                for pg in optimizer.param_groups:
+                    pg["lr"] = lr * scale
+            global_step += 1
             wavs = batch["wavs"].to(device)
             wav_lens = batch["wav_lens"].to(device)
             targets = batch["targets"].to(device)
@@ -535,7 +542,7 @@ def main() -> None:
 
             optimizer.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
             train_losses.append(float(loss.item()))
             pbar.set_postfix(loss=f"{loss.item():.3f}")
