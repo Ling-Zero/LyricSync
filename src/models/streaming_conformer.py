@@ -63,11 +63,8 @@ class CausalMultiHeadAttention(nn.Module):
 
         if kv_cache is not None:
             prev_k, prev_v = kv_cache
-            k = torch.cat([prev_k, k], dim=2)
-            v = torch.cat([prev_v, v], dim=2)
-            if k.size(2) > self.max_cache_len:
-                k = k[:, :, -self.max_cache_len :, :]
-                v = v[:, :, -self.max_cache_len :, :]
+            k = torch.cat([prev_k, k], dim=2)[:, :, -self.max_cache_len :, :]
+            v = torch.cat([prev_v, v], dim=2)[:, :, -self.max_cache_len :, :]
 
         new_cache = (k, v)
         total_k = k.size(2)
@@ -131,6 +128,38 @@ class StreamingConformerBlock(nn.Module):
         return self.final_norm(x), new_conv, new_kv
 
 
+class CausalSubsampling(nn.Module):
+    """严格因果 2x 下采样模块，支持流式帧级缓存以消除 chunk 边界零填充伪影。"""
+
+    def __init__(self, n_mels: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv1d(n_mels, hidden_dim, kernel_size=3, stride=2, padding=0)
+        self.conv2 = nn.Conv1d(hidden_dim, hidden_dim, kernel_size=3, stride=1, padding=0)
+
+    def forward(
+        self,
+        log_mel: torch.Tensor,
+        mel_cache: torch.Tensor | None = None,
+        hid_cache: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # log_mel: (B, T_mel, n_mels)
+        x = log_mel.transpose(1, 2)  # (B, n_mels, T_mel)
+        if mel_cache is None:
+            x_pad = F.pad(x, (2, 0))
+        else:
+            x_pad = torch.cat([mel_cache, x], dim=-1)
+        new_mel_cache = x_pad[:, :, -2:]
+        h = F.silu(self.conv1(x_pad))  # (B, hidden_dim, T_mel // 2)
+
+        if hid_cache is None:
+            h_pad = F.pad(h, (2, 0))
+        else:
+            h_pad = torch.cat([hid_cache, h], dim=-1)
+        new_hid_cache = h_pad[:, :, -2:]
+        out = F.silu(self.conv2(h_pad)).transpose(1, 2)  # (B, T_sub, hidden_dim)
+        return out, new_mel_cache, new_hid_cache
+
+
 class StreamingLyricsAlignerModel(nn.Module):
     """端到端流式歌词对齐声学模型：2x 因果下采样 + N 层因果 Conformer + CTC Head。"""
 
@@ -149,13 +178,7 @@ class StreamingLyricsAlignerModel(nn.Module):
         self.hidden_dim = hidden_dim
         self.num_layers = num_layers
         self.chunk_frames = max(1, int(chunk_frames))
-        # 单层步长 2 因果 1D 卷积下采样，将 10ms/帧 降为 20ms/帧
-        self.subsampling = nn.Sequential(
-            nn.Conv1d(n_mels, hidden_dim, kernel_size=3, stride=2, padding=1),
-            nn.SiLU(),
-            nn.Conv1d(hidden_dim, hidden_dim, kernel_size=3, stride=1, padding=1),
-            nn.SiLU(),
-        )
+        self.subsampling = CausalSubsampling(n_mels, hidden_dim)
         self.blocks = nn.ModuleList([
             StreamingConformerBlock(
                 dim=hidden_dim,
@@ -176,7 +199,7 @@ class StreamingLyricsAlignerModel(nn.Module):
         Returns:
             logits: (B, T_sub, vocab_size)
         """
-        x = self.subsampling(log_mel.transpose(1, 2)).transpose(1, 2)  # (B, T/2, D)
+        x, _, _ = self.subsampling(log_mel)  # (B, T/2, D)
         for block in self.blocks:
             x, _, _ = block(x)
         return self.ctc_head(x)
@@ -187,7 +210,9 @@ class StreamingLyricsAlignerModel(nn.Module):
         conv_caches: torch.Tensor,
         k_caches: torch.Tensor,
         v_caches: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        sub_mel_cache: torch.Tensor | None = None,
+        sub_hid_cache: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         有状态流式 Chunk 前向（专用于 ONNX 导出与实时流式推理）。
         Args:
@@ -195,8 +220,12 @@ class StreamingLyricsAlignerModel(nn.Module):
             conv_caches: (num_layers, 1, hidden_dim, kernel_size - 1)
             k_caches: (num_layers, 1, num_heads, T_cache, head_dim)
             v_caches: (num_layers, 1, num_heads, T_cache, head_dim)
+            sub_mel_cache: (1, n_mels, 2)
+            sub_hid_cache: (1, hidden_dim, 2)
         """
-        x = self.subsampling(log_mel_chunk.transpose(1, 2)).transpose(1, 2)
+        x, new_sub_mel, new_sub_hid = self.subsampling(
+            log_mel_chunk, mel_cache=sub_mel_cache, hid_cache=sub_hid_cache
+        )
         new_conv_list = []
         new_k_list = []
         new_v_list = []
@@ -216,4 +245,6 @@ class StreamingLyricsAlignerModel(nn.Module):
             torch.stack(new_conv_list, dim=0),
             torch.stack(new_k_list, dim=0),
             torch.stack(new_v_list, dim=0),
+            new_sub_mel,
+            new_sub_hid,
         )

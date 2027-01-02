@@ -127,8 +127,8 @@ def main() -> None:
                 "duration_sec": round(len(seg_wav) / args.sr, 3),
                 "phonemes": phns,
                 "token_ids": token_ids,
-                "phn_start_time": phn_starts,
-                "phn_end_time": phn_ends,
+                "phn_start_time": None,
+                "phn_end_time": None,
             })
 
     with args.out_manifest.open("w", encoding="utf-8") as f:

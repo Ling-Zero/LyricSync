@@ -45,8 +45,12 @@ class StreamingChunkWrapper(nn.Module):
         conv_caches: torch.Tensor,
         k_caches: torch.Tensor,
         v_caches: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        return self.model.forward_chunk(log_mel_chunk, conv_caches, k_caches, v_caches)
+        sub_mel_cache: torch.Tensor,
+        sub_hid_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.model.forward_chunk(
+            log_mel_chunk, conv_caches, k_caches, v_caches, sub_mel_cache, sub_hid_cache
+        )
 
 
 def load_manifest_segments(paths: list[Path], max_samples: int | None = None) -> list[dict]:
@@ -331,17 +335,20 @@ def export_onnx_and_quantize(
     head_dim = hidden_dim // num_heads
     kernel_size = int(cfg["model"]["kernel_size"])
 
-    dummy_mel = torch.randn(1, 24, int(cfg["audio"]["n_mels"]))
+    n_mels = int(cfg["audio"]["n_mels"])
+    dummy_mel = torch.randn(1, 16, n_mels)
     dummy_conv = torch.zeros(num_layers, 1, hidden_dim, kernel_size - 1)
     dummy_k = torch.zeros(num_layers, 1, num_heads, 1, head_dim)
     dummy_v = torch.zeros(num_layers, 1, num_heads, 1, head_dim)
+    dummy_sub_mel = torch.zeros(1, n_mels, 2)
+    dummy_sub_hid = torch.zeros(1, hidden_dim, 2)
 
     torch.onnx.export(
         wrapper,
-        (dummy_mel, dummy_conv, dummy_k, dummy_v),
+        (dummy_mel, dummy_conv, dummy_k, dummy_v, dummy_sub_mel, dummy_sub_hid),
         str(onnx_fp32),
-        input_names=["log_mel_chunk", "conv_caches", "k_caches", "v_caches"],
-        output_names=["logits", "new_conv_caches", "new_k_caches", "new_v_caches"],
+        input_names=["log_mel_chunk", "conv_caches", "k_caches", "v_caches", "sub_mel_cache", "sub_hid_cache"],
+        output_names=["logits", "new_conv_caches", "new_k_caches", "new_v_caches", "new_sub_mel_cache", "new_sub_hid_cache"],
         dynamic_axes={
             "log_mel_chunk": {1: "t_mel"},
             "k_caches": {3: "t_cache"},
@@ -524,7 +531,7 @@ def main() -> None:
                     f_tgt = build_frame_targets(n_f, t_ids, p_starts, p_ends).to(device)
                     frame_ce_losses.append(F.cross_entropy(logits[idx_b, :n_f, :], f_tgt))
             if frame_ce_losses:
-                loss = loss + 0.8 * torch.stack(frame_ce_losses).mean()
+                loss = loss + 0.3 * torch.stack(frame_ce_losses).mean()
 
             if batch["teacher_list"]:
                 kl_losses = []
