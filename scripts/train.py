@@ -416,8 +416,8 @@ def main() -> None:
     train_ds = LyricsAlignDataset(
         train_items,
         sample_rate=sr,
-        snr_min=-2.0,
-        snr_max=12.0,
+        snr_min=float(cfg["training"].get("snr_min_db", -2.0)),
+        snr_max=float(cfg["training"].get("snr_max_db", 12.0)),
         augment=True,
         accompaniment_dir=args.accompaniment_dir,
     )

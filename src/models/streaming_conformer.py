@@ -37,9 +37,9 @@ class CausalDepthwiseSeparableConv1d(nn.Module):
 
 
 class CausalMultiHeadAttention(nn.Module):
-    """带因果/Chunk 掩码与 KV Cache 的多头自注意力。"""
+    """带因果/Chunk 掩码、RoPE 旋转位置编码与 KV Cache 的多头自注意力。"""
 
-    def __init__(self, dim: int, num_heads: int = 4, max_cache_len: int = 150, chunk_frames: int = 1) -> None:
+    def __init__(self, dim: int, num_heads: int = 4, max_cache_len: int = 1500, chunk_frames: int = 1) -> None:
         super().__init__()
         self.dim = dim
         self.num_heads = num_heads
@@ -48,6 +48,19 @@ class CausalMultiHeadAttention(nn.Module):
         self.chunk_frames = max(1, int(chunk_frames))
         self.qkv = nn.Linear(dim, dim * 3)
         self.proj = nn.Linear(dim, dim)
+        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def _apply_rope(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        # x: (B, H, T, D), pos: (T,)
+        freqs = torch.outer(pos.to(dtype=self.inv_freq.dtype), self.inv_freq)
+        cos = torch.cos(freqs).unsqueeze(0).unsqueeze(0).to(dtype=x.dtype)
+        sin = torch.sin(freqs).unsqueeze(0).unsqueeze(0).to(dtype=x.dtype)
+        x1 = x[..., 0::2]
+        x2 = x[..., 1::2]
+        out1 = x1 * cos - x2 * sin
+        out2 = x1 * sin + x2 * cos
+        return torch.stack((out1, out2), dim=-1).flatten(-2)
 
     def forward(
         self,
@@ -60,6 +73,11 @@ class CausalMultiHeadAttention(nn.Module):
         q = q.transpose(1, 2)  # (B, H, T, D)
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
+
+        past_k_len = kv_cache[0].size(2) if kv_cache is not None else 0
+        pos = torch.arange(past_k_len, past_k_len + t, device=x.device)
+        q = self._apply_rope(q, pos)
+        k = self._apply_rope(k, pos)
 
         if kv_cache is not None:
             prev_k, prev_v = kv_cache

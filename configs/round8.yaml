@@ -1,0 +1,29 @@
+# 第 8 轮高精度抗伴奏配置 (10层 384维 + RoPE + 240ms Chunk-Causal + 强伴奏混音)
+audio:
+  sample_rate: 16000
+  n_mels: 80
+  win_length_ms: 25
+  hop_length_ms: 10
+  downsample_factor: 2
+
+model:
+  hidden_dim: 384
+  num_layers: 10
+  num_heads: 6
+  kernel_size: 15
+  dropout: 0.1
+  chunk_frames: 12
+
+streaming:
+  chunk_size_ms: 240
+  lookahead_frames: 0
+  context_window_sec: 12.0
+
+training:
+  batch_size: 16
+  learning_rate: 4.0e-4
+  epochs: 35
+  ctc_loss_weight: 1.0
+  kl_distill_weight: 0.5
+  snr_min_db: -4.0
+  snr_max_db: 12.0
